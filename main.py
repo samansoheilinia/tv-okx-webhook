@@ -151,14 +151,16 @@ class Store:
             raise ValueError("This service handles one symbol; another symbol is already selected")
         if old and signal["ts"] < old["ts"]:
             return "ignored_older_signal"
-        # Latest target wins, but an already requested full close is never erased.
+        # Only the latest target owns future work. Never discard an in-flight order.
         new = dict(self.state)
         new["version"] += 1
         new["signal"] = signal
         new["status"] = "queued"
-        side, prev = signal["marketPosition"], signal["prevMarketPosition"]
-        if side == "flat" or (prev != "flat" and side != prev):
-            new["close_required"] = True
+        new["close_required"] = signal["marketPosition"] == "flat"
+        new["error"] = None
+        new.pop("partial_guard", None)
+        new["partial_retries"] = 0
+        new["exit_retries"] = 0
         with self.db:
             self.db.execute("INSERT INTO events VALUES (?, ?, ?)",
                             (signal["event"], signal["ts"], json.dumps(signal)))
@@ -169,6 +171,10 @@ class Store:
 
 
 class ExchangeError(Exception):
+    pass
+
+
+class MissingOrder(ExchangeError):
     pass
 
 
@@ -207,6 +213,8 @@ class OKX:
 
     async def get(self, path, **params):
         data = await self.call("GET", path, params=params)
+        if path == "/api/v5/trade/order" and data.get("code") == "51603":
+            raise MissingOrder("51603")
         if data.get("code") != "0" or not isinstance(data.get("data"), list):
             raise ExchangeError(f"OKX read rejected: {data.get('code')} {data.get('msg')}")
         return data["data"]
@@ -262,14 +270,60 @@ class OKX:
 
     async def order(self, cid):
         rows = await self.get("/api/v5/trade/order", instId=self.symbol, clOrdId=cid)
+        if not rows:
+            raise MissingOrder("Empty order lookup")
         if len(rows) != 1:
             raise ExchangeError("Order not found; acceptance remains unknown")
         return rows[0]
+
+    async def resolve_missing(self, active):
+        """Read-only fallback. Absence and position alone never prove execution."""
+        cid = active["cid"]
+        oid = active.get("ordId")
+        if oid:
+            try:
+                rows = await self.get("/api/v5/trade/order", instId=self.symbol, ordId=oid)
+            except MissingOrder:
+                rows = []
+            if rows:
+                if len(rows) != 1:
+                    raise ExchangeError("Ambiguous exchange ID response")
+                return rows[0], "ordId"
+        pending = await self.pending()
+        if pending:
+            if len(pending) == 1 and pending[0].get("clOrdId") == cid:
+                return pending[0], "pending"
+            raise ExchangeError("Other pending orders; review required")
+        if not self.inst_type:
+            await self.initialize()
+        age = time.time() - active["created"]
+        endpoint = "orders-history-archive" if age >= 6 * 86400 else "orders-history"
+        # expTime limits acceptance to five seconds. Allow for clock skew.
+        params = dict(instType=self.inst_type, instId=self.symbol, limit="100",
+                      begin=str(int((active["created"] - 60) * 1000)),
+                      end=str(int(min(time.time(), active["created"] + 60) * 1000)))
+        matches = []
+        for _ in range(3):
+            rows = await self.get("/api/v5/trade/" + endpoint, **params)
+            matches.extend(r for r in rows if r.get("clOrdId") == cid or
+                           (oid and r.get("ordId") == oid))
+            if len(rows) < 100:
+                break
+            params["after"] = rows[-1]["ordId"]
+        else:
+            raise ExchangeError("History window incomplete; review required")
+        if len(matches) != 1:
+            raise ExchangeError("Missing or ambiguous history; review required")
+        return matches[0], endpoint
 
     async def cancel(self, cid):
         data = await self.call("POST", "/api/v5/trade/cancel-order",
                                {"instId": self.symbol, "clOrdId": cid})
         log.warning("CANCEL_REQUEST clOrdId=%s code=%s", cid, data.get("code"))
+        rows = data.get("data") or []
+        if (data.get("code") != "0" or len(rows) != 1 or rows[0].get("sCode") != "0"
+                or rows[0].get("clOrdId") != cid):
+            raise ExchangeError("Cancel not acknowledged; order still tracked")
         # Cancellation acknowledgment is not proof of cancellation. Poll the order.
 
     async def submit(self, active):
@@ -318,22 +372,73 @@ class Engine:
     async def settle(self):
         state = self.store.state
         active = state["active"]
-        order = await self.exchange.order(active["cid"])
+        source = "direct"
+        try:
+            order = await self.exchange.order(active["cid"])
+        except MissingOrder:
+            if "missing_since" not in active:
+                active["missing_since"] = time.time()
+                self.store.save()
+                log.warning("RECOVERY_STARTED code=51603_or_empty symbol=%s clOrdId=%s",
+                            self.exchange.symbol, active["cid"])
+            try:
+                order, source = await self.exchange.resolve_missing(active)
+            except Exception:
+                # The worker backs off, but a new target never clears the hold.
+                if time.time() - active["missing_since"] >= 30 and not active.get("review"):
+                    active["review"] = True
+                    self.store.save()
+                    log.error("RECOVERY_REVIEW symbol=%s clOrdId=%s verify exchange before any action",
+                              self.exchange.symbol, active["cid"])
+                raise ExchangeError(f"RECOVERY_BLOCKED symbol={self.exchange.symbol} "
+                                    f"clOrdId={active['cid']} unresolved order") from None
+        recovering = "missing_since" in active
+        if recovering:
+            try:
+                verified = (
+                    order["instId"] == self.exchange.symbol and
+                    order["clOrdId"] == active["cid"] and
+                    re.fullmatch(r"[1-9][0-9]*", order["ordId"]) and
+                    (not active.get("ordId") or active["ordId"] == order["ordId"]) and
+                    order["side"] == active["side"] and
+                    order["tdMode"] == "isolated" and order["posSide"] == "net" and
+                    order["ordType"] == "market" and
+                    str(order["reduceOnly"]).lower() == str(active["reduce"]).lower() and
+                    number(order["sz"]) == D(active["size"]) and
+                    abs(int(order["cTime"]) / 1000 - active["created"]) <= 60 and
+                    number(order["accFillSz"]) <= D(active["size"]) and
+                    (order["state"] != "filled" or number(order["accFillSz"]) == D(active["size"]))
+                )
+            except (KeyError, ValueError, TypeError, OverflowError):
+                verified = False
+            if not verified:
+                raise ExchangeError(f"RECOVERY_CONFLICT symbol={self.exchange.symbol} clOrdId={active['cid']}")
+            if source == "pending" and order["state"] not in ("live", "partially_filled"):
+                raise ExchangeError("RECOVERY_CONFLICT unexpected pending status")
+            if source.startswith("orders-history") and order["state"] not in ("filled", "canceled", "mmp_canceled"):
+                raise ExchangeError("RECOVERY_CONFLICT unexpected historical status")
         status = order.get("state")
         if status not in ("filled", "canceled", "mmp_canceled"):
             if status not in ("live", "partially_filled"):
                 raise ExchangeError("Unknown order state; reconciliation required")
             # A market order should complete promptly. Cancel lingering orders and
             # obsolete entries, then verify terminal status before any new order.
-            obsolete = active["version"] != state["version"] and not active["reduce"]
+            obsolete = active["version"] != state["version"]
             if obsolete or time.time() - active["created"] > 5:
                 if time.time() - active.get("cancel_at", 0) >= 1:
                     active["cancel_at"] = time.time()
                     self.store.save()
                     await self.exchange.cancel(active["cid"])
+                    # Require an acknowledged bot cancellation for partial completion.
+                    active["cancel_ack"] = True
+                    self.store.save()
             self.status("waiting_order_terminal")
             return
         fill = number(order.get("accFillSz"))
+        if (fill > D(active["size"]) or (status == "filled" and fill != D(active["size"]))
+                or (order.get("clOrdId") and order["clOrdId"] != active["cid"])
+                or (active.get("ordId") and order.get("ordId") != active["ordId"])):
+            raise ExchangeError("RECOVERY_CONFLICT inconsistent order or fill")
         expected = D(active["before"]) + fill * (1 if active["side"] == "buy" else -1)
         actual = await self.exchange.position()
         if actual != expected:
@@ -341,12 +446,41 @@ class Engine:
             self.status("waiting_position_confirmation",
                         f"Expected {expected}; observed {actual}; verify account if this persists")
             return
+        if recovering:
+            if await self.exchange.pending():
+                raise ExchangeError("RECOVERY_BLOCKED pending order still visible")
+            log.info("RECOVERY_VERIFIED source=%s symbol=%s clOrdId=%s state=%s",
+                     source, self.exchange.symbol, active["cid"], status)
+        hold = False
+        if status != "filled" and active["version"] == state["version"]:
+            # Acknowledged, terminal bot cancellations only. An exit never opens risk.
+            counter = "exit_retries" if active["reduce"] else "partial_retries"
+            retries = state.get(counter, 0)
+            limit = 3 if active["reduce"] else 1
+            can_finish = (status == "canceled" and active.get("cancel_ack")
+                          and (fill > 0 or active["reduce"])
+                          and fill < D(active["size"]) and retries < limit
+                          and order.get("clOrdId") == active["cid"]
+                          and order.get("instId") == self.exchange.symbol
+                          and order.get("side") == active["side"]
+                          and number(order.get("sz")) == D(active["size"]))
+            if can_finish:
+                state[counter] = retries + 1
+                state["partial_guard"] = dict(position=str(actual), side=active["side"],
+                                              remainder=str(D(active["size"]) - fill), reduce=active["reduce"])
+            else:
+                hold = True
+                state["done"] = active["version"]
+                state["close_required"] = False
         log.info("ORDER_CONFIRMED clOrdId=%s state=%s filled=%s position=%s",
                  active["cid"], status, fill, actual)
         state["active"] = None
         state["error"] = None
         self.store.save()
-        self.status("order_confirmed")
+        if hold:
+            self.status("exit_review" if active["reduce"] else "partial_review", f"symbol={self.exchange.symbol} clOrdId={active['cid']} no automatic retry")
+        else:
+            self.status("order_confirmed")
         journal("terminal", self.exchange.symbol, active.get("journal_event"), active["version"],
                 active, order, getattr(self.exchange, "settle_ccy", None))
 
@@ -357,6 +491,7 @@ class Engine:
                   "reduce": reduce, "created": time.time()}
         active["journal_event"] = (state.get("signal") or {}).get("event")
         # Record BEFORE network I/O. Restart recovery requires optional persistent storage.
+        active["is_remainder"] = state.pop("partial_guard", None) is not None
         state["active"] = active
         state["status"] = "submitting_close" if reduce else "submitting_entry"
         state["error"] = None
@@ -368,6 +503,7 @@ class Engine:
         rows = result.get("data")
         row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
         if result.get("code") == "0" and row.get("sCode") == "0" and row.get("ordId"):
+            active["ordId"] = str(row["ordId"])
             self.status("order_accepted")
             return
         # Only explicit validation / trading-rule rejection is treated as definite.
@@ -375,9 +511,14 @@ class Engine:
         code = str(row.get("sCode") or result.get("code") or "")
         if len(code) == 5 and code.startswith(("510", "511")):
             state["active"] = None
-            if not reduce:
-                # Do not hammer insufficient funds / permissions failures.
+            # A definite rejection is not a timeout. Do not retry a rejected
+            # order indefinitely. Keep a newer queued target intact.
+            if active["version"] == state["version"]:
                 state["done"] = active["version"]
+                state["close_required"] = False
+                if reduce:
+                    log.error("EXIT_REVIEW symbol=%s clOrdId=%s rejected=%s",
+                              self.exchange.symbol, active["cid"], code)
             self.initialized_at = 0.0
             self.store.save()
             raise ExchangeError(f"Order rejected {code}: {row.get('sMsg') or result.get('msg')}")
@@ -394,15 +535,33 @@ class Engine:
             return  # No new environment variable required: symbol comes from JSON.
         # Resolve in-flight requests BEFORE refreshing metadata.
         if state["active"]:
+            active = state["active"]
+            latest = state.get("signal") or {}
+            wants_exit = (latest.get("marketPosition") == "flat" or
+                          (latest.get("prevMarketPosition") in ("long", "short") and
+                           (latest.get("marketPosition") != latest["prevMarketPosition"] or
+                            D(latest["targetPositionSize"]) < D(latest["prevPositionSize"]))))
+            if (wants_exit and time.time() - active["created"] >= 5
+                    and active.get("exit_warned") != state["version"]):
+                log.error("EXIT_WAITING symbol=%s version=%s clOrdId=%s",
+                          self.exchange.symbol, state["version"], active["cid"])
+                active["exit_warned"] = state["version"]
+                self.store.save()
             await self.settle()
             return
         if not self.ready or time.monotonic() - self.initialized_at > 600:
             await self.exchange.initialize()
             self.ready = True
             self.initialized_at = time.monotonic()
-        if state["version"] == state["done"] and not state["close_required"]:
+        if state["version"] == state["done"]:
+            if state["close_required"]:
+                state["close_required"] = False
+                self.store.save()
             return
+        version = state["version"]
         actual, pending = await asyncio.gather(self.exchange.position(), self.exchange.pending())
+        if version != self.store.state["version"]:
+            return  # Re-read position and pending orders for the replacement target.
         if pending:
             raise ExchangeError("Untracked pending order exists on this symbol; resolve it first")
         # Reload after awaits: a new signal may have arrived while reading OKX.
@@ -412,26 +571,47 @@ class Engine:
             return
         raw = D(signal["target"])
         target = floor_size(raw.copy_abs(), self.exchange.step) * direction(raw)
-        if actual and (raw == 0 or direction(actual) != direction(raw)):
-            state["close_required"] = True
+        # Never act on a legacy sticky close flag without a current target.
+        state["close_required"] = False
+        guard = state.get("partial_guard")
+        def stop(reason, detail):
+            state["done"] = state["version"]
+            state.pop("partial_guard", None)
+            self.status(reason, f"symbol={self.exchange.symbol} version={state['version']} {detail}")
             self.store.save()
-        if state["close_required"]:
-            if actual:
-                chunk = min(abs(actual), self.exchange.maximum)
-                chunk = floor_size(chunk, self.exchange.step)
-                if chunk <= 0:
-                    raise ExchangeError("Close remainder below lotSz; requires exchange investigation")
-                await self.submit(actual, chunk, "sell" if actual > 0 else "buy", True)
-                return
-            state["close_required"] = False
-            self.store.save()
-            log.info("FLAT_CONFIRMED version=%s", state["version"])
-        if raw and (abs(target) < self.exchange.minimum):
+        if guard and actual != D(guard["position"]):
+            stop("partial_review", "position changed before remainder")
+            return
+        reversing = bool(actual and raw and direction(actual) != direction(raw))
+        reducing = bool(actual and (not raw or reversing or abs(target) < abs(actual)))
+        age = time.time() - signal["ts"]
+        # A strategy reduction cannot add exposure if the account is already smaller.
+        source_cut = (signal.get("marketPosition") in ("long", "short")
+                      and signal.get("marketPosition") == signal.get("prevMarketPosition")
+                      and D(signal["targetPositionSize"]) < D(signal["prevPositionSize"]))
+        if source_cut and (reversing or abs(actual) < abs(target)):
+            stop("exit_review", "reduction would add or reverse exposure")
+            return
+        # A stale entry is not authority to reduce an unexpectedly larger position.
+        exit_intent = (not raw or source_cut or
+                       (signal.get("prevMarketPosition") in ("long", "short")
+                        and signal.get("marketPosition") != signal["prevMarketPosition"]))
+        if reducing and not exit_intent and age > self.max_entry_age:
+            stop("exit_review", "expired non-exit signal would reduce exposure")
+            return
+        if reducing and age > self.max_entry_age:
+            log.warning("DELAYED_EXIT symbol=%s version=%s age_s=%.1f", self.exchange.symbol,
+                        state["version"], age)
+        if not reducing and target != actual and age > self.max_entry_age:
+            stop("entry_expired", f"age_s={age:.1f} actual={actual} target={target} no new exposure")
+            return
+        if raw and not reversing and abs(target) < self.exchange.minimum:
             state["done"] = state["version"]
             self.status("entry_blocked_below_minimum", "Target is below minSz; no minimum-size substitution")
             self.store.save()
             return
-        delta = target - actual
+        # A reversal closes first. Opening requires a fresh subsequent tick at zero.
+        delta = -actual if reversing else target - actual
         if not delta:
             state["done"] = state["version"]
             self.status("target_reached")
@@ -439,12 +619,13 @@ class Engine:
             self.store.save()
             return
         reduce = bool(actual and direction(delta) != direction(actual))
-        if not reduce and time.time() - signal["ts"] > self.max_entry_age:
-            state["done"] = state["version"]
-            self.status("entry_expired", "Exit was preserved; new exposure is too old")
-            self.store.save()
-            return
-        size = floor_size(min(abs(delta), self.exchange.maximum), self.exchange.step)
+        cap = min(abs(delta), self.exchange.maximum)
+        if guard:
+            if guard["reduce"] != reduce or guard["side"] != ("buy" if delta > 0 else "sell"):
+                stop("partial_review", "direction changed before remainder")
+                return
+            cap = min(cap, D(guard["remainder"]))
+        size = floor_size(cap, self.exchange.step)
         if size <= 0 or (not reduce and size < self.exchange.minimum):
             state["done"] = state["version"]
             self.status("untradeable_difference", "Difference below lotSz/minSz; no oversizing")
