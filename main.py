@@ -61,6 +61,20 @@ def valid_symbol(value):
     return value
 
 
+def reference_price(value):
+    """Optional analytics only. No rejection, order sizing or ID changes."""
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        text = str(value)
+        if not re.fullmatch(r"[0-9]{1,14}(?:[.][0-9]{1,18})?(?:[eE][+-]?[0-9]{1,2})?", text):
+            return None
+        px = number(text)
+        return format(px, "f") if px > 0 else None
+    except (ValueError, ArithmeticError):
+        return None
+
+
 def normalize(data, symbol):
     """Require target semantics; never fall back to amount=1 or amount=0.01."""
     if not isinstance(data, dict):
@@ -118,6 +132,9 @@ def normalize(data, symbol):
             result["qtyMultiplier"] = format(multiplier.normalize(), "f")
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":"))
     result["event"] = hashlib.sha256(canonical.encode()).hexdigest()
+    # Attach only after hashing. Do not copy alert bodies or credentials.
+    result["tvClose"] = reference_price(data.get("price"))
+    result["tvOrderPx"] = reference_price(data.get("strategyPrice"))
     return result
 
 
@@ -340,7 +357,8 @@ def journal(kind, symbol, event, version, active=None, order=None, currency=None
         row = dict(kind=kind, symbol=symbol, event=event, version=version)
         if active:
             row.update(clOrdId=active["cid"], side=active["side"],
-                       reduceOnly=active["reduce"])
+                       reduceOnly=active["reduce"], tvClose=active.get("tvClose"),
+                       tvOrderPx=active.get("tvOrderPx"))
         if order is not None:
             row["settleCcy"] = currency or None
             for key in ("ordId", "state", "accFillSz", "avgPx", "pnl", "fee",
@@ -489,7 +507,10 @@ class Engine:
         active = {"cid": "tv" + uuid.uuid4().hex[:30], "version": state["version"],
                   "before": str(actual), "size": str(size), "side": side,
                   "reduce": reduce, "created": time.time()}
-        active["journal_event"] = (state.get("signal") or {}).get("event")
+        reference = state.get("signal") or {}
+        active["journal_event"] = reference.get("event")
+        active["tvClose"] = reference.get("tvClose")
+        active["tvOrderPx"] = reference.get("tvOrderPx")
         # Record BEFORE network I/O. Restart recovery requires optional persistent storage.
         active["is_remainder"] = state.pop("partial_guard", None) is not None
         state["active"] = active
