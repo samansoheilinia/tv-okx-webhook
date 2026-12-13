@@ -1,7 +1,6 @@
 """TradingView -> OKX target-position bridge, multiple symbols / isolated / net.
 
-Read README_TWO_ENTRY_FA.md BEFORE deployment. This variant requires barTime/interval.
- This service submits real orders when
+Read README_FA.md BEFORE deployment. This service submits real orders when
 OKX_FLAG=0 (same default as the original). Never run two copies for one account.
 """
 import asyncio
@@ -117,93 +116,9 @@ def normalize(data, symbol):
                 raise ValueError("Scaled target exceeds the supported quantity range")
             result["target"] = format(scaled * sides[side], "f")
             result["qtyMultiplier"] = format(multiplier.normalize(), "f")
-    try:
-        gate_metadata(data, result)
-    except (ValueError, TypeError, OverflowError):
-        # Invalid entry metadata blocks qualification, never a valid source exit.
-        result["bar_valid"] = False
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":"))
     result["event"] = hashlib.sha256(canonical.encode()).hexdigest()
     return result
-
-
-def gate_metadata(data, result):
-    """Separate candle identity from alert-fire time. Missing metadata cannot qualify."""
-    bar, interval = data.get("barTime"), data.get("interval")
-    if bar is None or interval is None:
-        return
-    if not isinstance(interval, str) or not re.fullmatch(r"[1-9][0-9]{0,4}", interval):
-        raise ValueError("interval must be the minute-based chart interval (e.g. 15 or 30)")
-    stamp = datetime.fromisoformat(str(bar).replace("Z", "+00:00"))
-    if stamp.tzinfo is None:
-        raise ValueError("barTime must include timezone")
-    bar_ts = stamp.timestamp()
-    if not bar_ts <= result["ts"] + 10:
-        raise ValueError("barTime is after alert time")
-    # A candle identity that is too old for its own alert is not usable for entry.
-    result["barTime"] = stamp.astimezone(timezone.utc).isoformat()
-    result["interval"] = interval
-    result["bar_valid"] = result["ts"] < bar_ts + int(interval) * 60 + 10
-
-
-def gate_transition(gate, signal):
-    """Pure shadow-position state machine; never counts webhook deliveries.
-
-    Existing target is in exchange sizing units, shadow quantities remain unscaled.
-    New exposure is allowed only after flat -> entry -> same-bar addition.
-    Every exit is still translated, and additional increases never raise the cap.
-    """
-    side, previous_side = signal["marketPosition"], signal["prevMarketPosition"]
-    qty, previous_qty = D(signal["targetPositionSize"]), D(signal["prevPositionSize"])
-    multiplier = D(signal.get("qtyMultiplier", "1"))
-    bar = (signal.get("barTime"), signal.get("interval"))
-    metadata_ok = all(bar) and signal.get("bar_valid", False)
-    old = dict(gate or {})
-    if side == "flat":
-        return {"side": "flat", "qty": "0", "qualified": False,
-                "blocked": False, "cap": "0"}, D(0), "flat_exit", True
-    if old and side == old.get("side") and qty == D(old.get("qty", "0")):
-        return old, None, "duplicate_transition", False
-    matched = (previous_side == old.get("side") and
-               previous_qty == D(old.get("qty", "0"))) if old else previous_side == "flat"
-    new_cycle = (previous_side == "flat" or previous_side != side)
-    if new_cycle and matched:
-        fresh = {"side": side, "qty": str(qty), "first_bar": list(bar),
-                 "qualified": False, "blocked": not metadata_ok, "cap": "0",
-                 "multiplier": str(multiplier), "additions": 1}
-        reason = "waiting_same_bar_second" if metadata_ok else "blocked_missing_bar_metadata"
-        # Target zero also closes the old real position on a source reversal.
-        return fresh, D(0), reason, True
-    if not matched:
-        # Missing/out-of-order transitions cannot manufacture confirmation.
-        # Preserve only a shadow snapshot and flatten any tracked exposure.
-        return {"side": side, "qty": str(qty), "qualified": False, "blocked": True,
-                "cap": "0", "multiplier": str(multiplier)}, D(0), "blocked_source_gap", True
-    if multiplier != D(old.get("multiplier", "1")):
-        # Do not resize a live cycle merely because a template was edited.
-        new = dict(old, side=side, qty=str(qty), qualified=False, blocked=True, cap="0")
-        return new, D(0), "blocked_multiplier_change", True
-    new = dict(old, side=side, qty=str(qty))
-    sign = D(1) if side == "long" else D(-1)
-    if qty < previous_qty:
-        if old.get("qualified"):
-            remaining = min(qty * multiplier, D(old["cap"]))
-            new["cap"] = str(remaining)
-            return new, remaining * sign, "qualified_partial_exit", False
-        new["blocked"] = True
-        return new, D(0), "ignored_unqualified_partial_exit", False
-    if old.get("qualified"):
-        # Unexpected additional entry makes ownership of later partial exits ambiguous.
-        # This policy is for a two-entry source strategy; flatten and block the cycle.
-        new.update(qualified=False, blocked=True, cap="0")
-        return new, D(0), "blocked_extra_entry", True
-    if (not old.get("blocked") and old.get("additions") == 1 and metadata_ok
-            and list(bar) == old.get("first_bar")):
-        cap = qty * multiplier
-        new.update(qualified=True, additions=2, cap=str(cap))
-        return new, cap * sign, "same_bar_second_confirmed", False
-    new["blocked"] = True
-    return new, D(0), "ignored_unqualified_cycle", False
 
 
 class Store:
@@ -221,14 +136,6 @@ class Store:
         }
         if self.state["identity"] != identity:
             raise RuntimeError("Database belongs to different credentials/mode/symbol; do not reuse it")
-        policy = "same_bar_two_v1"
-        if self.state.get("gate_policy") not in (None, policy):
-            raise RuntimeError("Different entry-filter policy in database")
-        if self.state.get("gate_policy") is None:
-            prior = self.state.get("signal")
-            if self.state.get("active") or self.state.get("close_required") or (prior and prior["marketPosition"] != "flat"):
-                raise RuntimeError("Cannot migrate an active unfiltered ledger; finish/flatten it first")
-            self.state.update(gate_policy=policy, gate=None, gate_reason="awaiting_first_entry")
         self.save()
 
     def save(self):
@@ -244,19 +151,13 @@ class Store:
             raise ValueError("This service handles one symbol; another symbol is already selected")
         if old and signal["ts"] < old["ts"]:
             return "ignored_older_signal"
-        shadow, execution_target, reason, force_close = gate_transition(self.state.get("gate"), signal)
-        if execution_target is None:
-            with self.db:
-                self.db.execute("INSERT INTO events VALUES (?, ?, ?)",
-                                (signal["event"], signal["ts"], json.dumps(signal)))
-            return reason
+        # Latest target wins, but an already requested full close is never erased.
         new = dict(self.state)
         new["version"] += 1
-        filtered = dict(signal)
-        filtered["sourceTarget"] = signal["target"]
-        filtered["target"] = format(execution_target, "f")
-        new.update(signal=filtered, gate=shadow, gate_reason=reason, status="queued")
-        if force_close:
+        new["signal"] = signal
+        new["status"] = "queued"
+        side, prev = signal["marketPosition"], signal["prevMarketPosition"]
+        if side == "flat" or (prev != "flat" and side != prev):
             new["close_required"] = True
         with self.db:
             self.db.execute("INSERT INTO events VALUES (?, ?, ?)",
@@ -264,8 +165,7 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO state VALUES (1, ?)", (json.dumps(new),))
         self.state.clear()
         self.state.update(new)
-        return reason
-
+        return "queued"
 
 
 class ExchangeError(Exception):
@@ -335,6 +235,7 @@ class OKX:
             raise ExchangeError("Instrument was not found; check OKX_INST_ID and OKX_INST_TYPE")
         instrument = rows[0]
         self.inst_type = instrument["instType"]
+        self.settle_ccy = instrument.get("settleCcy")
         self.step, self.minimum = number(instrument["lotSz"]), number(instrument["minSz"])
         self.maximum = number(instrument["maxMktSz"])
         if min(self.step, self.minimum, self.maximum) <= 0:
@@ -377,6 +278,25 @@ class OKX:
             "side": active["side"], "ordType": "market", "sz": active["size"],
             "reduceOnly": active["reduce"], "clOrdId": active["cid"],
         })
+
+
+def journal(kind, symbol, event, version, active=None, order=None, currency=None):
+    """Report only allow-listed fields. Missing values must not become zeros."""
+    try:
+        row = dict(kind=kind, symbol=symbol, event=event, version=version)
+        if active:
+            row.update(clOrdId=active["cid"], side=active["side"],
+                       reduceOnly=active["reduce"])
+        if order is not None:
+            row["settleCcy"] = currency or None
+            for key in ("ordId", "state", "accFillSz", "avgPx", "pnl", "fee",
+                        "feeCcy", "rebate", "rebateCcy", "uTime", "fillTime"):
+                value = order.get(key)
+                row[key] = str(value)[:80] if isinstance(value, (str, int, float)) and value != "" else None
+        log.info("OKX_JOURNAL_V1 %s", json.dumps(row, separators=(",", ":"), allow_nan=False))
+    except Exception:
+        # Reporting must never affect order processing.
+        return
 
 
 class Engine:
@@ -427,12 +347,15 @@ class Engine:
         state["error"] = None
         self.store.save()
         self.status("order_confirmed")
+        journal("terminal", self.exchange.symbol, active.get("journal_event"), active["version"],
+                active, order, getattr(self.exchange, "settle_ccy", None))
 
     async def submit(self, actual, size, side, reduce):
         state = self.store.state
         active = {"cid": "tv" + uuid.uuid4().hex[:30], "version": state["version"],
                   "before": str(actual), "size": str(size), "side": side,
                   "reduce": reduce, "created": time.time()}
+        active["journal_event"] = (state.get("signal") or {}).get("event")
         # Record BEFORE network I/O. Restart recovery requires optional persistent storage.
         state["active"] = active
         state["status"] = "submitting_close" if reduce else "submitting_entry"
@@ -440,6 +363,7 @@ class Engine:
         self.store.save()
         log.info("ORDER_SUBMIT symbol=%s version=%s reduceOnly=%s side=%s size=%s clOrdId=%s",
                  self.exchange.symbol, active["version"], reduce, side, size, active["cid"])
+        journal("submit", self.exchange.symbol, active.get("journal_event"), active["version"], active)
         result = await self.exchange.submit(active)
         rows = result.get("data")
         row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
@@ -511,6 +435,7 @@ class Engine:
         if not delta:
             state["done"] = state["version"]
             self.status("target_reached")
+            journal("target", self.exchange.symbol, signal["event"], state["version"])
             self.store.save()
             return
         reduce = bool(actual and direction(delta) != direction(actual))
@@ -579,8 +504,6 @@ async def lifespan(app):
         valid_symbol(symbol)
     state_path = os.getenv("STATE_DB", "").strip()
     persistent = bool(state_path and state_path != ":memory:")
-    if not persistent:
-        raise RuntimeError("Two-entry filter requires persistent STATE_DB; shadow and in-flight orders must survive restart")
     if persistent:
         path = Path(state_path)
         if not path.is_absolute() or not path.parent.is_dir():
@@ -637,7 +560,6 @@ async def lifespan(app):
                 tasks[instrument] = asyncio.create_task(engine.run(), name=instrument)
             app.state.engine = engines[primary]
             log.info("MULTI_SYMBOL_READY symbols=%d storage=%s", len(engines), app.state.storage)
-            log.info("SAME_BAR_TWO_ENTRY_READY: first entry ignored; same-bar second sets total target")
             yield
         finally:
             for task in tasks.values():
@@ -717,17 +639,11 @@ async def webhook(request: Request):
     except sqlite3.Error:
         raise HTTPException(503, "Signal was NOT recorded; state storage unavailable") from None
     engine.wake.set()
-    log.info("GATE symbol=%s decision=%s bar=%s interval=%s source_before=%s:%s source_after=%s:%s execution_target=%s",
-             signal["instId"], result, signal.get("barTime", "missing"),
-             signal.get("interval", "missing"), signal["prevMarketPosition"],
-             signal["prevPositionSize"], signal["marketPosition"], signal["targetPositionSize"],
-             engine.store.state["signal"]["target"])
+    journal(result, signal["instId"], signal["event"], engine.store.state["version"] if result == "queued" else None)
     log.info("SIGNAL_%s event=%s target=%s ack_ms=%.1f signal_age_ms=%.0f",
-             result.upper(), signal["event"][:12], engine.store.state["signal"]["target"],
+             result.upper(), signal["event"][:12], signal["target"],
              (time.monotonic() - start) * 1000, (time.time() - signal["ts"]) * 1000)
-    return {"status": result, "event": signal["event"], "execution": "asynchronous",
-            "gate_reason": engine.store.state["gate_reason"],
-            "executionTarget": engine.store.state["signal"]["target"]}
+    return {"status": result, "event": signal["event"], "execution": "asynchronous"}
 
 
 @app.get("/check")
