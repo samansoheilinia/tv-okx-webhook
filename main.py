@@ -15,6 +15,7 @@ import os
 import sqlite3
 import tempfile
 import re
+import random
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -73,6 +74,29 @@ def reference_price(value):
         return format(px, "f") if px > 0 else None
     except (ValueError, ArithmeticError):
         return None
+
+
+def strategy_metadata(data):
+    """Optional sanitized observability only; NEVER used for event identity,
+    routing, sizing, ordering, risk limits or deciding which strategy wins.
+    """
+    fields = {
+        "strategyId": r"[A-Za-z0-9._:-]{1,64}",
+        "strategyRevision": r"[A-Za-z0-9._:-]{1,64}",
+        "interval": r"[A-Za-z0-9]{1,12}",
+        "configHash": r"[0-9A-Fa-f]{64}",
+    }
+    result = {}
+    for key, pattern in fields.items():
+        value = data.get(key)
+        # Existing TradingView templates may send interval as an integer.
+        if key == "interval" and type(value) is int:
+            value = str(value)
+        if isinstance(value, str) and re.fullmatch(pattern, value):
+            result[key] = value.lower() if key == "configHash" else value
+        else:
+            result[key] = None
+    return result
 
 
 def normalize(data, symbol):
@@ -135,6 +159,7 @@ def normalize(data, symbol):
     # Attach only after hashing. Do not copy alert bodies or credentials.
     result["tvClose"] = reference_price(data.get("price"))
     result["tvOrderPx"] = reference_price(data.get("strategyPrice"))
+    result.update(strategy_metadata(data))
     return result
 
 
@@ -195,12 +220,120 @@ class MissingOrder(ExchangeError):
     pass
 
 
+class AccountConfigCache:
+    """One cache per credential/environment/endpoint lifespan.
+
+    The caller binds a read-only account-config fetcher for exactly that account.
+    Only a structurally valid response is cached. Refresh at 8m, hard expiry at
+    10m. A single shared task prevents per-engine retries from amplifying 429s.
+    Order and position data must NEVER be put in this cache.
+    """
+    def __init__(self, fetch, *, clock=time.monotonic, jitter=random.random):
+        self.fetch = fetch
+        self.clock = clock
+        self.jitter = jitter
+        self.mode = None
+        self.expires_at = 0.0
+        self.next_attempt = clock()
+        self.failures = 0
+        self.task = None
+        self._expired_reported = False
+
+    def _valid(self):
+        return self.mode is not None and self.clock() < self.expires_at
+
+    def _start(self):
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self._refresh(), name="okx-account-config-refresh")
+        return self.task
+
+    async def _refresh(self):
+        try:
+            rows = await self.fetch()
+            if (not isinstance(rows, list) or len(rows) != 1
+                    or not isinstance(rows[0], dict)
+                    or rows[0].get("posMode") not in ("net_mode", "long_short_mode")):
+                raise ExchangeError("Malformed account config")
+            mode = rows[0]["posMode"]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.failures += 1
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            delay = min(30.0, 2 ** min(self.failures - 1, 5)) + self.jitter()
+            if status == 429:
+                try:
+                    retry_after = float(exc.response.headers.get("Retry-After", "0"))
+                    if 0 < retry_after < float("inf"):
+                        delay = max(delay, retry_after)
+                except (TypeError, ValueError):
+                    pass
+            self.next_attempt = self.clock() + delay
+            # Log sanitized metadata only; never credentials or config content.
+            log.warning("ACCOUNT_CONFIG_REFRESH_FAILED type=%s status=%s retry_s=%.1f valid=%s",
+                        type(exc).__name__, status, delay, self._valid())
+            self._report_expired_if_needed()
+            return
+        now = self.clock()
+        self.mode = mode
+        self.expires_at = now + 600.0
+        self.next_attempt = now + 480.0
+        self.failures = 0
+        self._expired_reported = False
+        log.info("ACCOUNT_CONFIG_REFRESHED mode=%s", mode)
+
+    def _report_expired_if_needed(self):
+        if not self._valid() and not self._expired_reported:
+            log.error("ACCOUNT_CONFIG_EXPIRED new submissions blocked; queued exit retained")
+            self._expired_reported = True
+
+    def require_net_now(self):
+        """Synchronous final gate immediately before recording a new order."""
+        if not self._valid():
+            self._report_expired_if_needed()
+            raise ExchangeError("Account config unavailable or expired; retry without a new order")
+        if self.mode != "net_mode":
+            raise ExchangeError("Only One-way/net_mode is supported; no account settings were changed")
+
+    async def ensure_net(self):
+        # A caller cancellation cannot cancel the refresh for other engines.
+        if self.clock() >= self.next_attempt:
+            self._start()
+        if not self._valid() and self.task is not None and not self.task.done():
+            await asyncio.shield(self.task)
+        self.require_net_now()
+
+    async def run(self):
+        # Refresh before a trade reaches the hard-expiry boundary.
+        # On shutdown, lifespan cancels this runner and the shared task.
+        while True:
+            if self.clock() >= self.next_attempt:
+                await asyncio.shield(self._start())
+            # Report expiry even with no trading signal and during Retry-After.
+            self._report_expired_if_needed()
+            # Bounded idle poll also handles an early refresh triggered by an
+            # engine observing an unexpected account/position mode.
+            await asyncio.sleep(max(0.1, min(5.0, self.next_attempt - self.clock())))
+
+    def request_refresh(self):
+        # If healthy, a changed-position observation can request a new read.
+        # Do not bypass an active failure/backoff window.
+        if self.failures == 0:
+            self.next_attempt = min(self.next_attempt, self.clock())
+
+    async def close(self):
+        if self.task and not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+
 class OKX:
-    def __init__(self, client, key, secret, passphrase, flag, base, symbol, inst_type):
+    def __init__(self, client, key, secret, passphrase, flag, base, symbol, inst_type, account_config=None):
         self.client, self.key, self.secret = client, key, secret
         self.passphrase, self.flag, self.base = passphrase, flag, base
         self.symbol, self.inst_type = symbol, inst_type
         self.step = self.minimum = self.maximum = None
+        self.account_config = account_config
 
     async def call(self, method, path, payload=None, params=None):
         if params:
@@ -236,7 +369,15 @@ class OKX:
             raise ExchangeError(f"OKX read rejected: {data.get('code')} {data.get('msg')}")
         return data["data"]
 
-    async def initialize(self):
+    async def ensure_net_mode(self):
+        if self.account_config is not None:
+            await self.account_config.ensure_net()
+            return
+        config = await self.get("/api/v5/account/config")
+        if not config or config[0].get("posMode") != "net_mode":
+            raise ExchangeError("Only One-way/net_mode is supported; no account settings were changed")
+
+    async def initialize_instruments(self):
         async def find_instruments():
             kinds = [self.inst_type] if self.inst_type else ["FUTURES", "SWAP"]
             async def read_kind(kind):
@@ -250,11 +391,7 @@ class OKX:
                         if row.get("instId") == self.symbol]
             batches = await asyncio.gather(*(read_kind(kind) for kind in kinds))
             return [row for batch in batches for row in batch]
-        config, instruments = await asyncio.gather(
-            self.get("/api/v5/account/config"), find_instruments(),
-        )
-        if not config or config[0].get("posMode") != "net_mode":
-            raise ExchangeError("Only One-way/net_mode is supported; no account settings were changed")
+        instruments = await find_instruments()
         rows = [x for x in instruments if x.get("instId") == self.symbol]
         if len(rows) != 1:
             raise ExchangeError("Instrument was not found; check OKX_INST_ID and OKX_INST_TYPE")
@@ -268,6 +405,9 @@ class OKX:
         log.info("CONFIG_VERIFIED symbol=%s lotSz=%s minSz=%s maxMktSz=%s",
                  self.symbol, self.step, self.minimum, self.maximum)
 
+    async def initialize(self):
+        await asyncio.gather(self.ensure_net_mode(), self.initialize_instruments())
+
     async def position(self):
         rows = await self.get("/api/v5/account/positions", instId=self.symbol)
         total = D("0")
@@ -278,6 +418,8 @@ class OKX:
             if not size.is_finite():
                 raise ExchangeError("Non-finite position")
             if size and (row.get("posSide") != "net" or row.get("mgnMode") != "isolated"):
+                if self.account_config is not None:
+                    self.account_config.request_refresh()
                 raise ExchangeError("Unexpected position mode: requires isolated/net")
             total += size
         return total
@@ -312,7 +454,8 @@ class OKX:
                 return pending[0], "pending"
             raise ExchangeError("Other pending orders; review required")
         if not self.inst_type:
-            await self.initialize()
+            # Read-only recovery must not depend on fresh account config.
+            await self.initialize_instruments()
         age = time.time() - active["created"]
         endpoint = "orders-history-archive" if age >= 6 * 86400 else "orders-history"
         # expTime limits acceptance to five seconds. Allow for clock skew.
@@ -351,10 +494,13 @@ class OKX:
         })
 
 
-def journal(kind, symbol, event, version, active=None, order=None, currency=None):
+def journal(kind, symbol, event, version, active=None, order=None, currency=None, metadata=None):
     """Report only allow-listed fields. Missing values must not become zeros."""
     try:
         row = dict(kind=kind, symbol=symbol, event=event, version=version)
+        # Keep V1 schema backward-compatible; new optional fields are null
+        # for pre-change/legacy alerts and orders.
+        row.update(strategy_metadata(active if active is not None else (metadata or {})))
         if active:
             row.update(clOrdId=active["cid"], side=active["side"],
                        reduceOnly=active["reduce"], tvClose=active.get("tvClose"),
@@ -511,6 +657,7 @@ class Engine:
         active["journal_event"] = reference.get("event")
         active["tvClose"] = reference.get("tvClose")
         active["tvOrderPx"] = reference.get("tvOrderPx")
+        active.update(strategy_metadata(reference))
         # Record BEFORE network I/O. Restart recovery requires optional persistent storage.
         active["is_remainder"] = state.pop("partial_guard", None) is not None
         state["active"] = active
@@ -580,6 +727,9 @@ class Engine:
                 self.store.save()
             return
         version = state["version"]
+        config = getattr(self.exchange, "account_config", None)
+        if config is not None:
+            await config.ensure_net()
         actual, pending = await asyncio.gather(self.exchange.position(), self.exchange.pending())
         if version != self.store.state["version"]:
             return  # Re-read position and pending orders for the replacement target.
@@ -636,7 +786,7 @@ class Engine:
         if not delta:
             state["done"] = state["version"]
             self.status("target_reached")
-            journal("target", self.exchange.symbol, signal["event"], state["version"])
+            journal("target", self.exchange.symbol, signal["event"], state["version"], metadata=signal)
             self.store.save()
             return
         reduce = bool(actual and direction(delta) != direction(actual))
@@ -652,6 +802,9 @@ class Engine:
             self.status("untradeable_difference", "Difference below lotSz/minSz; no oversizing")
             self.store.save()
             return
+        # No await between the final account-mode check and recording an order.
+        if config is not None:
+            config.require_net_now()
         await self.submit(actual, size, "buy" if delta > 0 else "sell", reduce)
 
     async def run(self):
@@ -748,6 +901,13 @@ async def lifespan(app):
             supported.add(symbol)
         engines, tasks = {}, {}
         app.state.engines, app.state.tasks = engines, tasks
+        # Construct only one account cache for all engines and /check. The
+        # binding cannot cross account credentials, demo/live mode, or base URL.
+        account_reader = OKX(client, os.environ["OKX_API_KEY"], os.environ["OKX_SECRET_KEY"],
+                             os.environ["OKX_PASSPHRASE"], flag, base, primary, kind)
+        config = AccountConfigCache(lambda: account_reader.get("/api/v5/account/config"))
+        config_task = asyncio.create_task(config.run(), name="okx-account-config")
+        app.state.account_config = config
         try:
             for instrument in sorted(supported):
                 if instrument == primary:
@@ -756,7 +916,7 @@ async def lifespan(app):
                     ledger = Store(state_path + "." + instrument if persistent else ":memory:",
                                    identity + ":" + instrument)
                 exchange = OKX(client, os.environ["OKX_API_KEY"], os.environ["OKX_SECRET_KEY"],
-                               os.environ["OKX_PASSPHRASE"], flag, base, instrument, kind)
+                               os.environ["OKX_PASSPHRASE"], flag, base, instrument, kind, config)
                 engine = Engine(ledger, exchange, max_age)
                 engines[instrument] = engine
                 tasks[instrument] = asyncio.create_task(engine.run(), name=instrument)
@@ -766,7 +926,9 @@ async def lifespan(app):
         finally:
             for task in tasks.values():
                 task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            config_task.cancel()
+            await asyncio.gather(*tasks.values(), config_task, return_exceptions=True)
+            await config.close()
             for engine in engines.values():
                 if engine.store is not store:
                     engine.store.db.close()
@@ -841,7 +1003,8 @@ async def webhook(request: Request):
     except sqlite3.Error:
         raise HTTPException(503, "Signal was NOT recorded; state storage unavailable") from None
     engine.wake.set()
-    journal(result, signal["instId"], signal["event"], engine.store.state["version"] if result == "queued" else None)
+    journal(result, signal["instId"], signal["event"],
+            engine.store.state["version"] if result == "queued" else None, metadata=signal)
     log.info("SIGNAL_%s event=%s target=%s ack_ms=%.1f signal_age_ms=%.0f",
              result.upper(), signal["event"][:12], signal["target"],
              (time.monotonic() - start) * 1000, (time.time() - signal["ts"]) * 1000)
@@ -861,7 +1024,8 @@ async def check(instId: str = "", x_webhook_secret: str = Header(default="")):
         raise HTTPException(422, str(exc)) from None
     source = app.state.engine.exchange
     probe = OKX(app.state.client, source.key, source.secret, source.passphrase,
-                source.flag, source.base, symbol, os.getenv("OKX_INST_TYPE", ""))
+                source.flag, source.base, symbol, os.getenv("OKX_INST_TYPE", ""),
+                app.state.account_config)
     try:
         await probe.initialize()
         # Verify private position-read permission too; never expose account sizes.
